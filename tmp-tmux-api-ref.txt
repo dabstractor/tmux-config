@@ -1,0 +1,68 @@
+     begin-selection (vi: Space) (emacs: C-Space)
+             Begin selection.
+
+     bottom-line (vi: L)
+             Move to the bottom line.
+
+     cancel (vi: q) (emacs: Escape)
+             Exit copy mode.
+
+     clear-selection (vi: Escape) (emacs: C-g)
+             Clear the current selection.
+
+     copy-end-of-line [-CP] [prefix]
+             Copy from the cursor position to the end of the line.  prefix is used to name the new paste buffer.
+
+     copy-end-of-line-and-cancel [-CP] [prefix]
+             Copy from the cursor position and exit copy mode.
+
+     copy-pipe-end-of-line [-CP] [command] [prefix]
+             Copy from the cursor position to the end of the line and pipe the text to command.  prefix is used to name the new paste buffer.
+
+     copy-pipe-end-of-line-and-cancel [-CP] [command] [prefix]
+             Same as copy-pipe-end-of-line but also exit copy mode.
+
+     copy-line [-CP] [prefix]
+             Copy the entire line.
+
+     copy-line-and-cancel [-CP] [prefix]
+             Copy the entire line and exit copy mode.
+
+     copy-pipe-line [-CP] [command] [prefix]
+             Copy the entire line and pipe the text to command.  prefix is used to name the new paste buffer.
+
+     copy-pipe-line-and-cancel [-CP] [command] [prefix]
+             Same as copy-pipe-line but also exit copy mode.
+
+     copy-pipe [-CP] [command] [prefix]
+             Copy the selection, clear it and pipe its text to command.  prefix is used to name the new paste buffer.
+
+     copy-pipe-no-clear [-CP] [command] [prefix]
+             Same as copy-pipe but do not clear the selection.
+
+     copy-pipe-and-cancel [-CP] [command] [prefix]
+             Same as copy-pipe but also exit copy mode.
+
+     copy-selection [-CP] [prefix]
+             Copies the current selection.
+
+     copy-selection-no-clear [-CP] [prefix]
+             Same as copy-selection but do not clear the selection.
+
+     copy-selection-and-cancel [-CP] [prefix] (vi: Enter) (emacs: M-w)
+             Copy the current selection and exit copy mode.
+
+     cursor-down (vi: j) (emacs: Down)
+             Move the cursor down.
+
+     cursor-down-and-cancel
+             Same as cursor-down but also exit copy mode if reaching the bottom.
+
+     cursor-left (vi: h) (emacs: Left)
+             Move the cursor left.
+
+     cursor-right (vi: l) (emacs: Right)
+             Move the cursor right.
+
+     cursor-up (vi: k) (emacs: Up)
+     
