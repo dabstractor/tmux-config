@@ -4,7 +4,7 @@ After the prefix: `c` closes a pane (15s), `Ctrl+c` or `Ctrl+w` a window (30s), 
 
 - `Prefix u` restores your latest pending item; `Prefix Q` commits it immediately. During the first three seconds only, the very next key can instead be bare `Alt+u` or `Q`. Any other key goes through normally and ends that shortcut. Copy mode keeps its keys. Set `@close_quick_window` to `0` for prefixed actions only, without shortening live retention.
 - `Prefix q` then `q`, `w`, or `s` immediately destroys the current pane, window, or session. Escape cancels. `Prefix Space` displays pane numbers.
-- The stack belongs to the initiating client. Reattaching to a temporarily parked session adopts it. If a close cannot safely be completed, check `tmux list-sessions` for retained work. An old `__tmux_close_hold__` belongs to the previous implementation; inspect its windows before removing anything. No live undo survives a server restart.
+- Undo is per client. All pending panes/windows share one temporary `__tmux_close_hold__` session; it disappears with its last window. Visiting it cancels expiry and returns parked work as intact windows. Changed windows are also returned rather than destroyed. Reloading recovers untracked windows. Whole-session closes stay in place and reopening cancels them. No live undo survives a server restart.
 - Reload with `Prefix Ctrl+r`. Regression check: `python3 -B tests/close-lifecycle.py` (private test sockets, no TPM or persistence plugins).
 
 ## Original implementation brief
