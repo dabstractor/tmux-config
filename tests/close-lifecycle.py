@@ -1,0 +1,324 @@
+#!/usr/bin/env python3
+"""Run: python3 -B tests/close-lifecycle.py. All input goes to private PTYs."""
+import json
+import runpy
+import os
+import subprocess
+import time
+import unittest
+
+from harness import ROOT, Server
+
+P = b'\0'  # terminal Ctrl+Space
+
+
+class Close(unittest.TestCase):
+    def setUp(self):
+        self.server = Server()
+        self.addCleanup(self.server.stop)
+        self.tm = self.server.tmux
+        self.fd = self.server.start()
+
+    def keys(self, data, delay=.15):
+        os.write(self.fd, data)
+        return self.server.read(self.fd, delay)
+
+    def active(self):
+        return self.tm('list-clients', '-F', '#{session_id} #{window_id} #{pane_id}').split()
+
+    def table(self):
+        return self.tm('list-clients', '-F', '#{client_key_table}')
+
+    def arm_quick(self):
+        # The pane can move before tmux finishes installing the one-key table.
+        # Wait for the condition under test, not a fixed rendering delay.
+        self.keys(P + b'c', 0)
+        self.wait(lambda: self.table() == 'close-quick', timeout=1)
+
+    def stack(self):
+        return json.loads(self.tm('show', '-gqv', '@close_stack') or '[]')
+
+    def panes(self):
+        return dict(line.split() for line in self.tm('list-panes', '-a', '-F', '#{pane_id} #{pane_pid}').splitlines())
+
+    def windows(self):
+        return self.tm('list-windows', '-t', 'main:', '-F', '#{window_id}').split()
+
+    def wait(self, condition, timeout=2):
+        until = time.monotonic() + timeout
+        while time.monotonic() < until:
+            if condition():
+                return
+            self.server.read(self.fd, .025)
+        self.fail('condition timed out: ' + self.tm('show-messages')[:1200])
+
+    def test_migration(self):
+        keys = self.tm('list-keys')
+        for key in ['C-q', 'M-c', 'C-S-c', 'c', 'C', 'C-w', 'C-c', 'u', 'q']:
+            self.tm('bind', key, 'display-message', 'stale')
+        for key in ('Q', 'M-u'):
+            self.tm('bind', '-n', key, 'display-message', '@close_quick_tty')
+        for _ in range(2):
+            self.tm('source-file', self.server.config)
+            self.assertEqual(keys, self.tm('list-keys'))
+        for key, cmd in {'c':' pane ', 'C':' session ', 'C-c':' window ', 'C-w':' window ',
+                         'u':' undo ', 'Q':' commit ', 'q':'close-quit', 'Space':'display-panes',
+                         'v':'split-window -h', 's':'split-window -v', 'C-t':'break-pane',
+                         'T':'pane-to-session', 'w':'choose-tree -Zw', 'W':'choose-tree -s',
+                         'M-w':'choose-tree -Z', 'C-BSpace':'last-window', 'BSpace':'last-pane',
+                         'C-Space':'switch-popup', 'C-Enter':'auto_pane', 'C-n':'join-pane',
+                         'x':'confirm-before', '&':'confirm-before'}.items():
+            self.assertIn(cmd, self.tm('list-keys', '-T', 'prefix', key))
+        for key in ['C-q', 'M-c', 'C-S-c']:
+            self.assertNotRegex(keys, rf'prefix\s+{key}\s')
+        self.assertNotRegex(keys, r'root\s+(M-u|Q)\s')
+
+    def test_live_undo_and_quiet_timer(self):
+        self.tm('split-window', '-h', '-b', 'cat')
+        before = self.active(), self.panes()
+        self.arm_quick()
+        self.assertNotEqual(self.active(), before[0])
+        self.assertEqual(self.panes(), before[1])
+        self.wait(lambda: 'pending' in self.tm('show', '-gqv', '@close_pending'))
+        self.keys(b'\x1bu')
+        self.assertEqual((self.active(), self.panes()), before)
+        self.assertFalse(self.stack())
+        self.assertFalse(self.tm('show', '-gqv', '@close_pending'))
+        self.assertNotIn(b'returned 1', self.server.read(self.fd, 3.1))
+        self.assertNotIn('returned 1', self.tm('show-messages'))
+        self.assertEqual(self.table(), 'root')
+
+    def test_quick_commit_and_passthrough(self):
+        self.tm('split-window', '-h', 'cat')
+        victim = self.active()[2]
+        self.keys(P + b'c')
+        self.keys(b'zQ')
+        self.assertEqual(self.table(), 'root')
+        self.assertEqual(self.tm('capture-pane', '-p').strip(), 'zQ')
+        self.assertIn(victim, self.panes())
+        self.keys(P + b'Q')
+        self.assertNotIn(victim, self.panes())
+        self.tm('split-window', '-h', 'cat')
+        victim = self.active()[2]
+        self.keys(P + b'cQ', .32)
+        self.assertNotIn(victim, self.panes())
+        self.assertEqual(len(self.panes()), 1)
+        self.keys(P + b'Q' + P + b'u')
+        self.assertEqual(len(self.panes()), 1)
+
+    def test_ordinary_input_while_pending(self):
+        self.tm('split-window', '-h', 'cat')
+        victim = self.active()[2]
+        for data, expected in [(b'abcQ', 'abcQ'), ('δ🙂'.encode(), 'δ🙂'),
+                               (b'\x1b[200~Qpaste\x1b[201~', 'Qpaste')]:
+            self.arm_quick()
+            dest = self.active()[2]
+            before = self.tm('capture-pane', '-p', '-t', dest).strip()
+            self.keys(data)
+            self.assertEqual(self.tm('capture-pane', '-p', '-t', dest).strip(), before + expected)
+            self.assertEqual(self.table(), 'root')
+            self.assertEqual(self.stack()[-1]['id'], victim)
+            self.keys(P + b'u')
+            self.assertEqual(self.active()[2], victim)
+
+    def test_native_key_routes_while_pending(self):
+        second = self.tm('new-window', '-dP', '-F', '#{window_id}', 'cat')
+        self.tm('split-window', '-h', 'cat')
+        victim = self.active()[2]
+        self.keys(P + b'c')
+        self.keys(b'\x1bn')  # root Alt+n (keyboard Ctrl+Tab)
+        self.assertEqual(self.active()[1], second)
+        self.keys(P + b'u')
+        self.assertEqual(self.active()[2], victim)
+        self.keys(P + b'c' + P + b'v', .35)  # consecutive leader chords
+        self.assertEqual(len(self.panes()), 4)
+        self.assertEqual(self.table(), 'root')
+        self.keys(P + b'u')
+        self.assertEqual(self.active()[2], victim)
+
+    def test_copy_mode_and_prefixed_only(self):
+        dest = self.active()[2]
+        self.tm('copy-mode', '-t', dest)
+        self.tm('split-window', '-h', 'cat')
+        victim = self.active()[2]
+        self.keys(P + b'c')
+        self.assertEqual(self.table(), 'root')
+        self.assertEqual(self.tm('list-clients', '-F', '#{pane_in_mode}'), '1')
+        self.keys(b'q')
+        self.assertEqual(self.tm('list-clients', '-F', '#{pane_in_mode}'), '0')
+        self.keys(P + b'u')
+        self.tm('set', '-g', '@close_quick_window', '0')
+        self.keys(P + b'cQ', .3)
+        self.assertEqual(self.table(), 'root')
+        self.assertEqual(self.tm('capture-pane', '-p', '-t', dest).strip(), 'Q')
+        self.keys(P + b'u')
+        self.assertEqual(self.active()[2], victim)
+
+    def test_undo_hint_is_not_a_prefix(self):
+        self.tm('set', '-g', '@tubular_mode_bg', '#{?client_prefix,active,normal}')
+        for _ in range(2):
+            self.tm('source-file', self.server.config)
+        self.tm('split-window', 'cat')
+        self.arm_quick()
+        self.assertEqual(self.tm('list-clients', '-F', '#{E:@tubular_mode_bg}'), 'normal')
+        self.keys(P)
+        self.assertEqual(self.tm('list-clients', '-F', '#{E:@tubular_mode_bg}'), 'active')
+        self.keys(b'u')
+        self.assertFalse(self.stack())
+
+    def test_quick_timeout_and_leader(self):
+        self.tm('set', '-g', '@close_quick_window', '.45')
+        self.tm('split-window', 'cat')
+        before = self.active()
+        self.arm_quick()
+        self.wait(lambda: self.table() == 'root')
+        self.keys(b'Q')
+        self.assertEqual(self.tm('capture-pane', '-p', '-t', self.active()[2]).strip(), 'Q')
+        self.keys(P + b'u')
+        self.assertEqual(before, self.active())
+        self.keys(P + b'c')
+        self.keys(P, .6)
+        self.assertEqual(self.table(), 'prefix')  # stale timeout didn't reset leader
+        self.keys(b'u')
+        self.assertEqual(before, self.active())
+
+    def test_stack_window_order_and_promotion(self):
+        self.tm('new-window', 'cat')
+        self.tm('new-window', '-d', 'cat')
+        self.tm('split-window', 'cat')
+        before = self.active(), self.windows(), self.panes()
+        self.keys(P + b'c')
+        self.keys(P + b'c')  # last pane promotes to window
+        self.assertEqual([e['kind'] for e in self.stack()], ['pane', 'window'])
+        self.assertEqual(len(self.windows()), 2)
+        self.keys(P + b'u')
+        self.assertEqual(self.windows(), before[1])
+        self.keys(P + b'u')
+        self.assertEqual((self.active(), self.windows(), self.panes()), before)
+        for key in (b'\x03', b'\x17'):
+            self.keys(P + key)
+            self.assertEqual(len(self.windows()), 2)
+            self.keys(P + b'u')
+            self.assertEqual((self.active(), self.windows(), self.panes()), before)
+
+    def test_last_window_and_session(self):
+        before = self.active(), self.panes()
+        self.keys(P + b'c')
+        self.assertEqual(self.stack()[0]['kind'], 'session')
+        self.assertNotEqual(self.active()[0], before[0][0])
+        self.assertEqual(self.tm('list-sessions', '-F', '#{session_id}').count('$'), 2)
+        self.keys(P + b'u')
+        self.assertEqual(self.active(), before[0])
+        self.assertEqual(self.panes()[before[0][2]], before[1][before[0][2]])
+        self.keys(P + b'C')
+        self.keys(P + b'Q')
+        self.assertNotIn(before[0][2], self.panes())
+
+    def test_expiry_and_reclose(self):
+        self.tm('split-window', 'cat')
+        self.tm('set', '-g', '@close_grace_pane', '.65')
+        victim = self.active()[2]
+        self.keys(P + b'c')
+        self.keys(P + b'u')
+        self.tm('set', '-g', '@close_grace_pane', '1.25')
+        self.keys(P + b'c', .8)
+        self.assertIn(victim, self.panes())
+        self.wait(lambda: victim not in self.panes())
+        self.wait(lambda: not self.tm('show', '-gqv', '@close_pending'))
+        self.assertEqual(len(self.panes()), 1)
+        self.assertEqual(self.table(), 'root')
+
+    def test_final_guard_rechecks_session_contents(self):
+        # Simulate work arriving *after* the Python validation, as tmux is
+        # about to process the destroy command. The server must veto it.
+        helper = runpy.run_path(str(ROOT / 'scripts/soft-close.py'))
+        self.tm('new-window', 'cat')
+        self.keys(P + b'C')
+        entry = self.stack()[0]
+        tx = helper['Tmux'](self.server.sock)
+        self.assertTrue(helper['protected'](tx, entry, tx.sessions()))
+        self.tm('split-window', '-t', entry['hold'] + ':', 'cat')
+        before = self.panes()
+        helper['destroy'](tx, entry)
+        self.assertEqual(self.panes(), before)
+
+    def test_inactive_session_expires_but_not_the_landing_workspace(self):
+        self.tm('new-window', 'cat')
+        self.tm('split-window', 'cat')
+        self.tm('set', '-g', '@close_grace_session', '.6')
+        self.keys(P + b'C')
+        landing = self.active()[2]
+        self.wait(lambda: not self.stack())
+        self.assertEqual(list(self.panes()), [landing])
+
+    def test_session_adoption_and_changed_work(self):
+        self.tm('set', '-g', '@close_grace_session', '.65')
+        self.keys(P + b'C')
+        landing = self.active()[0]
+        self.tm('switch-client', '-t', 'main:')
+        self.tm('switch-client', '-t', landing + ':')
+        self.wait(lambda: not self.stack())
+        self.assertIn('main', self.tm('list-sessions', '-F', '#S'))
+        self.tm('new-window', 'cat')
+        self.keys(P + b'\x17')
+        held = self.stack()[0]['hold']
+        self.tm('split-window', '-t', held + ':', 'cat')
+        before = self.panes()
+        self.keys(P + b'Q')
+        self.assertEqual(self.panes(), before)
+        self.assertFalse(self.stack())
+
+    def test_missing_parent_and_picker(self):
+        self.tm('new-window', 'cat')
+        self.tm('split-window', 'cat')
+        victim = self.active()[2]
+        self.keys(P + b'c')
+        def pick(*args):
+            return subprocess.run([ROOT/'scripts/switch-or-new.sh', *args], env=self.server.env,
+                                  capture_output=True, text=True, check=True)
+        rows = pick('panes', self.server.sock)
+        self.assertFalse(rows.stderr)
+        self.assertNotIn(victim, rows.stdout)
+        self.assertIn(self.active()[2], rows.stdout)
+        tmp = self.server.home
+        (tmp/'query').write_text('no-match')
+        self.assertFalse(pick('search', tmp, self.server.sock).stderr)
+        self.assertFalse((tmp/(victim + '.label')).exists())
+        self.assertTrue((tmp/(self.active()[2] + '.label')).exists())
+        self.keys(P + b'qw')
+        self.keys(P + b'u')
+        self.assertEqual(self.active()[2], victim)
+        self.assertFalse(self.stack())
+
+    def test_quit_table(self):
+        self.tm('split-window', 'cat')
+        before = self.panes()
+        self.keys(P + b'q')
+        self.assertEqual(self.table(), 'close-quit')
+        self.keys(b'\x1b')
+        self.wait(lambda: self.table() == 'root')
+        self.keys(P + b'qj')
+        self.assertEqual(self.table(), 'root')
+        self.assertEqual(self.panes(), before)
+        self.keys(P + b'qq')
+        self.assertEqual(len(self.panes()), 1)
+        self.tm('new-session', '-ds', 'other', 'cat')
+        self.keys(P + b'qs')
+        self.assertEqual(self.tm('list-sessions', '-F', '#S'), 'other')
+
+    def test_linked_and_shared(self):
+        self.tm('new-session', '-ds', 'other', 'cat')
+        self.tm('new-window', 'cat')
+        self.tm('link-window', '-s', self.active()[1], '-t', 'other:')
+        before = self.panes()
+        self.keys(P + b'c')
+        self.assertFalse(self.stack())
+        self.assertEqual(before, self.panes())
+        self.tm('new-window', 'cat')
+        self.server.attach('main')
+        self.keys(P + b'c')
+        self.assertFalse(self.stack())
+
+
+if __name__ == '__main__':
+    unittest.main(verbosity=2)

@@ -72,7 +72,7 @@ case $1 in
 panes)
     # session id, window id, pane id, two spare fields (so hits and panes share
     # --with-nth=6..), then what fzf shows and searches.
-    tmux -S "$2" list-panes -a -F "#{session_id}$TAB#{window_id}$TAB#{pane_id}$TAB$TAB$TAB#{session_name}:#{window_index}.#{pane_index} #{window_name} · #{pane_current_command} · #{pane_current_path}#{?pane_active,#{?window_active,#{?session_active, (current),},},}"
+    tmux -S "$2" list-panes -a -f '#{==:#{@tmux_close_pending},}' -F "#{session_id}$TAB#{window_id}$TAB#{pane_id}$TAB$TAB$TAB#{session_name}:#{window_index}.#{pane_index} #{window_name} · #{pane_current_command} · #{pane_current_path}#{?pane_active,#{?window_active,#{?session_active, (current),},},}"
     exit 0 ;;
 context)
     tmp=$2 pid=$3 n=$4 kind=$5
@@ -98,7 +98,7 @@ search)
         [ -n "$pid" ] || continue
         search_worker "$tmp" "$socket" "$pid" "$height" "$hsize" "$label" "$@" &
     done <<EOF
-$(mux list-panes -a -F "#{pane_id}$TAB#{pane_height}$TAB#{history_size}$TAB#{session_name}:#{window_index}.#{pane_index} #{window_name}")
+$(mux list-panes -a -f '#{==:#{@tmux_close_pending},}' -F "#{pane_id}$TAB#{pane_height}$TAB#{history_size}$TAB#{session_name}:#{window_index}.#{pane_index} #{window_name}")
 EOF
     wait
     # Only known once every pane has finished streaming.
