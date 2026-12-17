@@ -58,7 +58,8 @@ class Close(unittest.TestCase):
 
     def test_migration(self):
         keys = self.tm('list-keys')
-        for key in ['C-q', 'M-c', 'C-S-c', 'c', 'C', 'C-w', 'C-c', 'u', 'q', 'Q']:
+        for key in ['C-q', 'M-c', 'C-S-c', 'c', 'C', 'C-w', 'C-c', 'u', 'q', 'Q',
+                    'BSpace', 'C-BSpace', 'S-BSpace', 'v', 'C-v', 'V']:
             self.tm('bind', key, 'display-message', 'stale')
         for key in ('Q', 'M-u'):
             self.tm('bind', '-n', key, 'display-message', '@close_quick_tty')
@@ -68,14 +69,15 @@ class Close(unittest.TestCase):
             self.assertEqual(keys, self.tm('list-keys'))
         for key, cmd in {'c':' pane ', 'C':' session ', 'C-c':' window ', 'C-w':' window ',
                          'u':' undo ', 'q':' quit ', 'Space':'display-panes',
-                         'v':'split-window -h', 's':'split-window -v', 'C-t':'break-pane',
+                         '%':'split-window -h', 's':'split-window -v', 'C-t':'break-pane',
                          'T':'pane-to-session', 'w':'choose-tree -Zw', 'W':'choose-tree -s',
-                         'M-w':'choose-tree -Z', 'C-BSpace':'last-window', 'BSpace':'last-pane',
+                         'M-w':'choose-tree -Z', 'C-v':'last-window', 'v':'last-pane',
+                         'V':'session_history.sh toggle', 'C-S-BSpace':'session_history.sh pick',
                          'C-Space':'switch-popup', 'C-Enter':'auto_pane', 'C-n':'join-pane',
                          'x':'confirm-before', '&':'confirm-before'}.items():
             self.assertIn(cmd, self.tm('list-keys', '-T', 'prefix', key))
         self.assertNotRegex(keys, r'-T close-quick\s')
-        for key in ['C-q', 'M-c', 'C-S-c', 'Q']:
+        for key in ['C-q', 'M-c', 'C-S-c', 'Q', 'BSpace', 'C-BSpace', 'S-BSpace']:
             self.assertNotRegex(keys, rf'prefix\s+{key}\s')
         self.assertNotRegex(keys, r'root\s+(M-u|Q)\s')
 
@@ -93,6 +95,23 @@ class Close(unittest.TestCase):
         self.assertNotIn(b'returned 1', self.server.read(self.fd, 3.1))
         self.assertNotIn('returned 1', self.tm('show-messages'))
         self.assertEqual(self.table(), 'root')
+
+    def test_v_stack_navigates_without_closing(self):
+        _, first, original = self.active()
+        self.tm('split-window', 'cat')
+        newer = self.active()[2]
+        self.keys(P + b'v')
+        self.assertEqual(self.active()[2], original)
+        self.keys(P + b'v')
+        self.assertEqual(self.active()[2], newer)
+        self.tm('new-window', 'cat')
+        second = self.active()[1]
+        self.keys(P + b'\x16')
+        self.assertEqual(self.active()[1], first)
+        self.keys(P + b'\x16')
+        self.assertEqual(self.active()[1], second)
+        self.assertEqual(len(self.panes()), 3)
+        self.assertFalse(self.stack())
 
     def test_lowercase_prefixed_commit_and_bare_passthrough(self):
         self.tm('split-window', '-h', 'cat')
@@ -152,7 +171,7 @@ class Close(unittest.TestCase):
         self.assertEqual(self.active()[1], second)
         self.keys(P + b'u')
         self.assertEqual(self.active()[2], victim)
-        self.keys(P + b'c' + P + b'v', .35)  # consecutive leader chords
+        self.keys(P + b'c' + P + b'%', .35)  # consecutive leader chords
         self.assertEqual(len(self.panes()), 4)
         self.assertEqual(self.table(), 'root')
         self.keys(P + b'u')

@@ -432,6 +432,7 @@ def main(action, socket, *args):
                     resolve(tm, stack, 'commit', client, heads, quick=True)
                 else:
                     tm('switch-client', '-c', client, '-T', 'close-quit', ';',
+                       'refresh-client', '-t', client, ';',
                        'display-message', '-c', client, 'quit: q pane · w window · s session · Esc cancel')
             elif action == 'undo':
                 heads = args[1][1:] if args[1].startswith('_') else None

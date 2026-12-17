@@ -5,11 +5,12 @@ After the prefix: `c` closes a pane (12s), `Ctrl+c` or `Ctrl+w` a window (15s), 
 - `Prefix u` restores the latest pending item throughout its retention period. **Lowercase `Prefix q`** commits that same pending item during the first five seconds. No bare undo or commit keys. Set `@close_quick_window` to `0` to disable the short commit window without shortening retention.
 - Otherwise, `Prefix q` opens the quit table: `q`, `w`, or `s` immediately destroys the current pane, window, or session. Escape cancels. `Prefix Space` displays pane numbers.
 - Undo is per client. All pending panes/windows share one temporary `__tmux_close_hold__` session; it disappears with its last window. Visiting it cancels expiry and returns parked work as intact windows. Changed windows are also returned rather than destroyed. Reloading recovers untracked windows. Whole-session closes stay in place and reopening cancels them. No live undo survives a server restart.
+- Last-active stack: `Prefix v` for pane, `Prefix Ctrl+v` for window, `Prefix Shift+v` for the last relevant session. Plain splits remain on `%` (side by side) and `s` (stacked).
 - Reload with `Prefix Ctrl+r`. Regression check: `python3 -B tests/close-lifecycle.py` (private test sockets, no TPM or persistence plugins).
 
 ## Original implementation brief (historical)
 
-The quick reference above supersedes the original timings and quick shortcuts below.
+The quick reference above supersedes the original timings, quick shortcuts, and last-active keys below.
 
 You are the new implementing Pi session in `/home/dustin/.config/tmux`. Dustin is monitoring you. Implement the changes now, not just a plan or review. This brief supersedes `docs/tmux-keymap-plan.md`, especially its Phase 1 cutoff, its reservations for later, and any stale comments saying to disable or preserve the old close ladder. **The entire close lifecycle is in scope now. Removing a shortcut without a functioning replacement is a failed implementation.** Work through to an integrated, tested result yourself.
 
