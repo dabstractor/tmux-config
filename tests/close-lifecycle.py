@@ -29,11 +29,15 @@ class Close(unittest.TestCase):
     def table(self):
         return self.tm('list-clients', '-F', '#{client_key_table}')
 
-    def arm_quick(self):
-        # The pane can move before tmux finishes installing the one-key table.
-        # Wait for the condition under test, not a fixed rendering delay.
+    def commit_ready(self):
+        return self.tm('list-clients', '-F', '#{m:*:#{client_pid}:*,#{@close_commit_clients}}').splitlines()[0] == '1'
+
+    def soft_close(self):
+        # A previous close may already be armed. Wait for the new token.
+        old = self.tm('show', '-gqv', '@close_heads')
         self.keys(P + b'c', 0)
-        self.wait(lambda: self.table() == 'close-quick', timeout=1)
+        self.wait(lambda: self.tm('show', '-gqv', '@close_heads') != old and self.commit_ready(), timeout=1)
+        self.assertEqual(self.table(), 'root')
 
     def stack(self):
         return json.loads(self.tm('show', '-gqv', '@close_stack') or '[]')
@@ -54,33 +58,35 @@ class Close(unittest.TestCase):
 
     def test_migration(self):
         keys = self.tm('list-keys')
-        for key in ['C-q', 'M-c', 'C-S-c', 'c', 'C', 'C-w', 'C-c', 'u', 'q']:
+        for key in ['C-q', 'M-c', 'C-S-c', 'c', 'C', 'C-w', 'C-c', 'u', 'q', 'Q']:
             self.tm('bind', key, 'display-message', 'stale')
         for key in ('Q', 'M-u'):
             self.tm('bind', '-n', key, 'display-message', '@close_quick_tty')
+            self.tm('bind', '-T', 'close-quick', key, 'display-message', 'stale')
         for _ in range(2):
             self.tm('source-file', self.server.config)
             self.assertEqual(keys, self.tm('list-keys'))
         for key, cmd in {'c':' pane ', 'C':' session ', 'C-c':' window ', 'C-w':' window ',
-                         'u':' undo ', 'Q':' commit ', 'q':'close-quit', 'Space':'display-panes',
+                         'u':' undo ', 'q':' quit ', 'Space':'display-panes',
                          'v':'split-window -h', 's':'split-window -v', 'C-t':'break-pane',
                          'T':'pane-to-session', 'w':'choose-tree -Zw', 'W':'choose-tree -s',
                          'M-w':'choose-tree -Z', 'C-BSpace':'last-window', 'BSpace':'last-pane',
                          'C-Space':'switch-popup', 'C-Enter':'auto_pane', 'C-n':'join-pane',
                          'x':'confirm-before', '&':'confirm-before'}.items():
             self.assertIn(cmd, self.tm('list-keys', '-T', 'prefix', key))
-        for key in ['C-q', 'M-c', 'C-S-c']:
+        self.assertNotRegex(keys, r'-T close-quick\s')
+        for key in ['C-q', 'M-c', 'C-S-c', 'Q']:
             self.assertNotRegex(keys, rf'prefix\s+{key}\s')
         self.assertNotRegex(keys, r'root\s+(M-u|Q)\s')
 
     def test_live_undo_and_quiet_timer(self):
         self.tm('split-window', '-h', '-b', 'cat')
         before = self.active(), self.panes()
-        self.arm_quick()
+        self.soft_close()
         self.assertNotEqual(self.active(), before[0])
         self.assertEqual(self.panes(), before[1])
         self.wait(lambda: 'pending' in self.tm('show', '-gqv', '@close_pending'))
-        self.keys(b'\x1bu')
+        self.keys(P + b'u')
         self.assertEqual((self.active(), self.panes()), before)
         self.assertFalse(self.stack())
         self.assertFalse(self.tm('show', '-gqv', '@close_pending'))
@@ -88,30 +94,46 @@ class Close(unittest.TestCase):
         self.assertNotIn('returned 1', self.tm('show-messages'))
         self.assertEqual(self.table(), 'root')
 
-    def test_quick_commit_and_passthrough(self):
+    def test_lowercase_prefixed_commit_and_bare_passthrough(self):
         self.tm('split-window', '-h', 'cat')
         victim = self.active()[2]
-        self.keys(P + b'c')
-        self.keys(b'zQ')
-        self.assertEqual(self.table(), 'root')
-        self.assertEqual(self.tm('capture-pane', '-p').strip(), 'zQ')
+        self.soft_close()
+        self.keys(b'zQq')
+        self.assertEqual(self.tm('capture-pane', '-p').strip(), 'zQq')
         self.assertIn(victim, self.panes())
         self.keys(P + b'Q')
-        self.assertNotIn(victim, self.panes())
+        self.assertIn(victim, self.panes())
+        self.keys(P + b'q')
+        self.wait(lambda: victim not in self.panes())
+        self.assertFalse(self.stack())
+        self.assertEqual(self.table(), 'root')
+        self.assertEqual(len(self.panes()), 1)
         self.tm('split-window', '-h', 'cat')
         victim = self.active()[2]
-        self.keys(P + b'cQ', .32)
-        self.assertNotIn(victim, self.panes())
+        self.keys(P + b'c' + P + b'q')
+        self.wait(lambda: victim not in self.panes())
         self.assertEqual(len(self.panes()), 1)
-        self.keys(P + b'Q' + P + b'u')
-        self.assertEqual(len(self.panes()), 1)
+
+    def test_stale_commit_does_not_retarget_or_arm_quit(self):
+        self.tm('split-window', '-h', 'cat')
+        self.soft_close()
+        old = self.tm('show', '-gqv', '@close_heads')
+        self.keys(P + b'u')
+        self.soft_close()
+        before = self.panes(), self.stack()
+        client = self.tm('list-clients', '-F', '#{client_name}')
+        helper = self.server.home / '.config/tmux/scripts/soft-close.py'
+        subprocess.run([helper, 'quit', self.server.sock, client, '_' + old, '1'],
+                       check=True, env=self.server.env)
+        self.assertEqual((self.panes(), self.stack()), before)
+        self.assertEqual(self.table(), 'root')
 
     def test_ordinary_input_while_pending(self):
         self.tm('split-window', '-h', 'cat')
         victim = self.active()[2]
         for data, expected in [(b'abcQ', 'abcQ'), ('δ🙂'.encode(), 'δ🙂'),
                                (b'\x1b[200~Qpaste\x1b[201~', 'Qpaste')]:
-            self.arm_quick()
+            self.soft_close()
             dest = self.active()[2]
             before = self.tm('capture-pane', '-p', '-t', dest).strip()
             self.keys(data)
@@ -159,7 +181,7 @@ class Close(unittest.TestCase):
         for _ in range(2):
             self.tm('source-file', self.server.config)
         self.tm('split-window', 'cat')
-        self.arm_quick()
+        self.soft_close()
         self.assertEqual(self.tm('list-clients', '-F', '#{E:@tubular_mode_bg}'), 'normal')
         self.keys(P)
         self.assertEqual(self.tm('list-clients', '-F', '#{E:@tubular_mode_bg}'), 'active')
@@ -170,7 +192,12 @@ class Close(unittest.TestCase):
         self.tm('set', '-g', '@close_quick_window', '.45')
         self.tm('split-window', 'cat')
         before = self.active()
-        self.arm_quick()
+        self.soft_close()
+        self.wait(lambda: not self.commit_ready())
+        self.keys(P + b'q')
+        self.assertEqual(self.table(), 'close-quit')
+        self.assertEqual(self.stack()[-1]['id'], before[2])
+        self.keys(b'\x1b')
         self.wait(lambda: self.table() == 'root')
         self.keys(b'Q')
         self.assertEqual(self.tm('capture-pane', '-p', '-t', self.active()[2]).strip(), 'Q')
@@ -206,9 +233,9 @@ class Close(unittest.TestCase):
         self.tm('new-window', 'cat')
         self.tm('split-window', 'cat')
         first = self.active()[2]
-        self.arm_quick()
+        self.soft_close()
         second = self.active()[2]
-        self.arm_quick()
+        self.soft_close()
         a, b = self.stack()
         self.assertEqual(a['hold'], b['hold'])
         self.assertEqual(len(self.tm('list-sessions').splitlines()), 2)
@@ -216,7 +243,7 @@ class Close(unittest.TestCase):
         self.wait(lambda: first not in self.panes())
         self.assertIn(second, self.panes())
         self.wait(lambda: len(self.stack()) == 1)
-        self.keys(P + b'Q')
+        self.keys(P + b'q')
         self.wait(lambda: self.tm('list-sessions', '-F', '#S') == 'main')
         self.assertNotIn(second, self.panes())
 
@@ -233,7 +260,7 @@ class Close(unittest.TestCase):
         self.assertNotEqual(a['owner'], b['owner'])
         self.keys(P + b'u')
         self.wait(lambda: len(self.stack()) == 1)
-        os.write(other, P + b'Q')
+        os.write(other, P + b'q')
         self.wait(lambda: not self.stack())
         sessions = self.tm('list-sessions', '-F', '#S #{window_panes}').splitlines()
         self.assertEqual(sorted(sessions), ['main 2', 'other 1'])
@@ -242,8 +269,8 @@ class Close(unittest.TestCase):
         self.tm('new-window', 'cat')
         self.tm('split-window', 'cat')
         before = self.panes()
-        self.arm_quick()
-        self.arm_quick()
+        self.soft_close()
+        self.soft_close()
         self.tm('switch-client', '-t', self.stack()[0]['hold'] + ':')
         self.wait(lambda: self.tm('list-sessions', '-F', '#S') == 'main')
         self.assertFalse(self.stack())
@@ -254,14 +281,14 @@ class Close(unittest.TestCase):
         helper = runpy.run_path(str(ROOT / 'scripts/soft-close.py'))
         self.tm('new-window', 'cat')
         self.tm('new-window', 'cat')
-        self.arm_quick()
-        self.arm_quick()
+        self.soft_close()
+        self.soft_close()
         a, b = self.stack()
         self.tm('split-window', '-t', b['parked'], 'cat')
         before = self.panes()
         helper['destroy'](helper['Tmux'](self.server.sock), b)
         self.assertEqual(self.panes(), before)
-        self.keys(P + b'Q')
+        self.keys(P + b'q')
         self.wait(lambda: b['parked'] in self.windows())
         self.assertEqual(self.panes(), before)
         self.assertEqual(self.stack(), [a])
@@ -272,7 +299,7 @@ class Close(unittest.TestCase):
     def test_reconcile_lost_state_and_name_collision(self):
         self.tm('split-window', 'cat')
         before = self.panes()
-        self.arm_quick()
+        self.soft_close()
         self.tm('set', '-gu', '@close_clock', ';', 'set', '-gu', '@close_stack')
         self.tm('source-file', self.server.config)
         self.assertEqual(self.tm('list-sessions', '-F', '#S'), 'main')
@@ -295,7 +322,7 @@ class Close(unittest.TestCase):
         self.assertEqual(self.active(), before[0])
         self.assertEqual(self.panes()[before[0][2]], before[1][before[0][2]])
         self.keys(P + b'C')
-        self.keys(P + b'Q')
+        self.keys(P + b'q')
         self.assertNotIn(before[0][2], self.panes())
 
     def test_expiry_and_reclose(self):
@@ -348,7 +375,7 @@ class Close(unittest.TestCase):
         held = self.stack()[0]['hold']
         self.tm('split-window', '-t', held + ':', 'cat')
         before = self.panes()
-        self.keys(P + b'Q')
+        self.keys(P + b'q')
         self.assertEqual(self.panes(), before)
         self.assertFalse(self.stack())
 
@@ -356,6 +383,7 @@ class Close(unittest.TestCase):
         self.tm('new-window', 'cat')
         self.tm('split-window', 'cat')
         victim = self.active()[2]
+        self.tm('set', '-g', '@close_quick_window', '0')
         self.keys(P + b'c')
         def pick(*args):
             return subprocess.run([ROOT/'scripts/switch-or-new.sh', *args], env=self.server.env,

@@ -80,7 +80,7 @@ def save(tm, stack):
     # for the lock. A concurrent expiry must not redirect Q to the next item.
     heads = {e['owner']: e for e in stack}
     # The border follows the item this client can undo, not the global
-    # countdown or the shorter close-quick key table. One PID list per scope,
+    # countdown or the shorter commit window. One PID list per scope,
     # so the border can shade pane closes differently from window closes.
     # Delimit whole PIDs. A client with both pending shows the wider scope.
     undo_panes, undo_windows = '', ''
@@ -89,8 +89,11 @@ def save(tm, stack):
             undo_panes += f':{pid}:'
         elif e['kind'] == 'window':
             undo_windows += f':{pid}:'
+    now = time.monotonic()
+    commit = ''.join(f':{pid}:' for pid, e in heads.items() if e['quick'] > now)
     tm('set', '-g', STACK, json.dumps(stack, separators=(',', ':')), ';',
        'set', '-g', '@close_heads', ','.join(f"{pid}:{e['token']}" for pid, e in heads.items()), ';',
+       'set', '-g', '@close_commit_clients', commit, ';',
        'set', '-g', '@close_undo_clients', undo_panes + undo_windows, ';',
        'set', '-g', '@close_undo_window_clients', undo_windows)
 
@@ -102,7 +105,7 @@ def status(tm, stack):
         e = stack[-1]
         left = max(0, math.ceil(e['deadline'] - time.monotonic()))
         label = ''.join(c for c in e['name'] if c.isprintable() and c not in '#%;')[:22]
-        text = f"{len(stack)} pending · {e['kind']} {label} {left}s · P u/Q"
+        text = f"{len(stack)} pending · {e['kind']} {label} {left}s · P u"
     tm('set', '-g', '@close_pending', text)
 
 
@@ -179,13 +182,6 @@ def sweep(tm, stack, retired):
             tm('move-window', '-d', '-s', sid + ':' + wid, '-t', dest + ':')
 
 
-def disarm(tm, e):
-    current = tm.clients().get(e['client'])
-    if current and current[:2] == [e['owner'], 'close-quick']:
-        tm('switch-client', '-c', e['client'], '-T', 'root')
-    e['quick'] = 0
-
-
 def tick(tm, generation):
     if tm.option(CLOCK) != generation:
         return 0
@@ -199,7 +195,7 @@ def tick(tm, generation):
         valid = protected(tm, e, sessions)
         if e['quick']:
             if not valid or now >= min(e['quick'], e['deadline']):
-                disarm(tm, e)
+                e['quick'] = 0
                 dirty = True
             else:
                 delay = min(delay, e['quick'] - now)
@@ -309,12 +305,6 @@ def close(tm, stack, client, scope, target):
     expected = [p.split(':')[1:] for p in affected if scope != 'pane' or p.split(':')[1] == target]
     if sorted(expected) != sorted(p.split(':')[1:] for p in e['contents']):
         raise ValueError(f"workspace changed; kept live at {e['hold']}")
-    # Never cover up a mode already in use on the destination pane, or
-    # take over a key sequence that the client has started in the meantime.
-    destination = tm.clients().get(client)
-    if (not destination or destination[:2] != [pid, 'root']
-            or tm.field(destination[4], '#{pane_in_mode}') == '1'):
-        quick = 0
     now = time.monotonic()
     for previous in stack:
         if previous['owner'] == pid:
@@ -325,8 +315,6 @@ def close(tm, stack, client, scope, target):
     if scope == 'session':
         tm('set', '-t', e['hold'], MARK, e['token'])
     start_clock(tm)
-    if quick:
-        tm('switch-client', '-c', client, '-T', 'close-quick')
     status(tm, stack)
 
 
@@ -378,7 +366,7 @@ def resolve(tm, stack, action, client, heads, quick=False):
         return
     now = time.monotonic()
     if quick and now >= e['quick']:
-        tm('send-keys', '-t', tm.clients()[client][4], 'Q' if action == 'commit' else 'M-u')
+        tm.message(client, 'Commit window expired; prefix + u can still undo before expiry')
         return
     if now >= e['deadline']:
         tm.message(client, 'Close expired')
@@ -426,9 +414,10 @@ def main(action, socket, *args):
                 start_clock(tm)
             else:
                 tm('set', '-gu', CLOCK)
-                for client, (_, table, *_) in tm.clients().items():
-                    if table == 'close-quick':
-                        tm('switch-client', '-c', client, '-T', 'root')
+            # Migration only: an attached client may still be in the old table.
+            for client, (_, table, *_) in tm.clients().items():
+                if table == 'close-quick':
+                    tm('switch-client', '-c', client, '-T', 'root')
             save(tm, stack)
             status(tm, stack)
             return
@@ -437,9 +426,16 @@ def main(action, socket, *args):
             stack = load(tm)
             if action == 'close':
                 close(tm, stack, client, *args[:2])
-            elif action in ('undo', 'commit'):
+            elif action == 'quit':
+                heads = args[1][1:]
+                if args[2] == '1':
+                    resolve(tm, stack, 'commit', client, heads, quick=True)
+                else:
+                    tm('switch-client', '-c', client, '-T', 'close-quit', ';',
+                       'display-message', '-c', client, 'quit: q pane · w window · s session · Esc cancel')
+            elif action == 'undo':
                 heads = args[1][1:] if args[1].startswith('_') else None
-                resolve(tm, stack, action, client, heads, 'quick' in args)
+                resolve(tm, stack, 'undo', client, heads)
             else:
                 raise ValueError('Reload tmux.conf for the new keymap')
         except (RuntimeError, KeyError, ValueError, subprocess.TimeoutExpired) as exc:

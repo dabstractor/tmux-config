@@ -1,13 +1,15 @@
 # Reversible tmux close — quick reference
 
-After the prefix: `c` closes a pane (15s), `Ctrl+c` or `Ctrl+w` a window (30s), `Shift+c` a session (60s). The last pane promotes to a window and the last window to a session. **Processes keep running during the grace period.**
+After the prefix: `c` closes a pane (12s), `Ctrl+c` or `Ctrl+w` a window (15s), `Shift+c` a session (30s). The last pane promotes to a window and the last window to a session. **Processes keep running during the grace period.**
 
-- `Prefix u` restores your latest pending item; `Prefix Q` commits it immediately. During the first three seconds only, the very next key can instead be bare `Alt+u` or `Q`. Any other key goes through normally and ends that shortcut. Copy mode keeps its keys. Set `@close_quick_window` to `0` for prefixed actions only, without shortening live retention.
-- `Prefix q` then `q`, `w`, or `s` immediately destroys the current pane, window, or session. Escape cancels. `Prefix Space` displays pane numbers.
+- `Prefix u` restores the latest pending item throughout its retention period. **Lowercase `Prefix q`** commits that same pending item during the first five seconds. No bare undo or commit keys. Set `@close_quick_window` to `0` to disable the short commit window without shortening retention.
+- Otherwise, `Prefix q` opens the quit table: `q`, `w`, or `s` immediately destroys the current pane, window, or session. Escape cancels. `Prefix Space` displays pane numbers.
 - Undo is per client. All pending panes/windows share one temporary `__tmux_close_hold__` session; it disappears with its last window. Visiting it cancels expiry and returns parked work as intact windows. Changed windows are also returned rather than destroyed. Reloading recovers untracked windows. Whole-session closes stay in place and reopening cancels them. No live undo survives a server restart.
 - Reload with `Prefix Ctrl+r`. Regression check: `python3 -B tests/close-lifecycle.py` (private test sockets, no TPM or persistence plugins).
 
-## Original implementation brief
+## Original implementation brief (historical)
+
+The quick reference above supersedes the original timings and quick shortcuts below.
 
 You are the new implementing Pi session in `/home/dustin/.config/tmux`. Dustin is monitoring you. Implement the changes now, not just a plan or review. This brief supersedes `docs/tmux-keymap-plan.md`, especially its Phase 1 cutoff, its reservations for later, and any stale comments saying to disable or preserve the old close ladder. **The entire close lifecycle is in scope now. Removing a shortcut without a functioning replacement is a failed implementation.** Work through to an integrated, tested result yourself.
 
