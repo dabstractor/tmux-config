@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # The picker behind prefix+C-Space: every pane in every session with a live
 # preview, plus a deep search over pane contents. Runs inside a display-popup;
-# args: socket, the client that opened it, and that client's pane (for new
-# sessions' start directory).
+# args: socket and the client that opened it. New sessions start in the best
+# z match for the typed name, or $HOME if there isn't one.
 #
 #   Enter     jump to the highlighted pane; if nothing matches, create a session
 #             named exactly as typed and switch to it
@@ -140,7 +140,7 @@ backspace)
     exit 0 ;;
 esac
 
-socket=$1 client=$2 pane=$3
+socket=$1 client=$2
 mux() { tmux -S "$socket" "$@"; }
 notice() { mux display-message -c "$client" "$1"; }
 escape_format() { printf '%s' "$1" | sed 's/#/##/g'; }
@@ -224,10 +224,19 @@ if mux has-session -t "=$name" 2>/dev/null; then
     notice "Switch: session '$(escape_format "$name")' already exists (Enter jumps to it)"
     exit 0
 fi
-cwd=$(mux display-message -p -t "$pane" '#{pane_current_path}' 2>/dev/null)
+# Resolve before creation so the first pane and the lazygit split hook both
+# see the right start path. The rupa/z shim doesn't support `--` and treats
+# -l as list mode, so never pass option-like names as queries.
+cwd=$HOME
+if [[ $name != -* ]] && resolved=$(zoxide query "$name" 2>/dev/null) &&
+        [[ $resolved == /* && $resolved != *"$NL"* && -d $resolved ]]; then
+    cwd=$resolved
+fi
+# The split hook runs before tmux resizes a detached session from default-size.
+width=$(mux display-message -p -c "$client" '#{client_width}') || exit 1
 # On failure tmux's error text is the only output ("duplicate session: x").
-if ! sid=$(mux new-session -dP -F '#{session_id}' -s "$(escape_format "$name")" \
-        ${cwd:+-c "$(escape_format "$cwd")"} 2>&1); then
+if ! sid=$(mux new-session -dP -x "$width" -F '#{session_id}' -s "$(escape_format "$name")" \
+        -c "$(escape_format "$cwd")" 2>&1); then
     notice "Switch: $(escape_format "$sid")"
     exit 1
 fi

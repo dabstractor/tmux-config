@@ -24,5 +24,5 @@ width=${4:-75%}
 height=${5:-30%}
 
 exec tmux -S "$socket" display-popup \
-    -c "$client" -E -w "$width" -h "$height" -x C -y C -T " Switch " \
-    bash "$HOME/.config/tmux/scripts/switch-or-new.sh" "$socket" "$client" "$pane"
+    -c "$client" -t "$pane" -E -w "$width" -h "$height" -x C -y C -T " Switch " \
+    bash "$HOME/.config/tmux/scripts/switch-or-new.sh" "$socket" "$client"
