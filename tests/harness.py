@@ -25,8 +25,14 @@ class Server:
         for name in ['plugins.conf', 'tmux.reset.conf', 'tubular.conf', 'repeat-keys.conf']:
             shutil.copy(ROOT / name, dest / name)
         (dest / 'scripts').mkdir()
-        for name in ['soft-close.py', 'close-hints.sh', 'switch-popup.sh', 'switch-or-new.sh', 'bind-repeat.sh']:
+        for name in ['soft-close.py', 'close-hints.sh', 'switch-popup.sh', 'switch-or-new.sh']:
             shutil.copy(ROOT / 'scripts' / name, dest / 'scripts' / name)
+        # tmux.conf loads tmux-bind-repeat from where TPM installs it. Stage the plugin checkout
+        # there (entry point + adapter only) so the isolated server runs the real artifact.
+        plugin = dest / 'plugins' / 'tmux-bind-repeat'
+        (plugin / 'scripts').mkdir(parents=True)
+        for rel in ['bind_repeat.tmux', 'scripts/bind-repeat.sh']:
+            shutil.copy(ROOT / 'plugins' / 'tmux-bind-repeat' / rel, plugin / rel)
         self.config = str(dest / 'tmux.conf')
         text = (ROOT / 'tmux.conf').read_text()
         text = '\n'.join(line for line in text.splitlines()
