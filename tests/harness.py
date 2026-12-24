@@ -33,6 +33,11 @@ class Server:
         (plugin / 'scripts').mkdir(parents=True)
         for rel in ['bind_repeat.tmux', 'scripts/bind-repeat.sh']:
             shutil.copy(ROOT / 'plugins' / 'tmux-bind-repeat' / rel, plugin / rel)
+        # Both picker entry points call tmux-spyglass, which has its own suite. Stand in for its
+        # launcher with the local one it replaced, so switch-picker.py keeps the rollback covered.
+        opener = dest / 'plugins' / 'tmux-spyglass' / 'scripts' / 'open.sh'
+        opener.parent.mkdir(parents=True)
+        opener.symlink_to(dest / 'scripts' / 'switch-popup.sh')
         self.config = str(dest / 'tmux.conf')
         text = (ROOT / 'tmux.conf').read_text()
         text = '\n'.join(line for line in text.splitlines()

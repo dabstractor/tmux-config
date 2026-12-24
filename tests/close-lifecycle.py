@@ -73,7 +73,7 @@ class Close(unittest.TestCase):
                          'T':'pane-to-session', 'w':'choose-tree -Zw', 'W':'choose-tree -s',
                          'M-w':'choose-tree -Z', 'C-v':'last-window', 'v':'last-pane',
                          'V':'session_history.sh toggle', 'C-S-BSpace':'session_history.sh pick',
-                         'C-Space':'switch-popup', 'C-Enter':'auto_pane', 'C-n':'join-pane',
+                         'C-Space':'tmux-spyglass/scripts/open.sh', 'C-Enter':'auto_pane', 'C-n':'join-pane',
                          'x':'confirm-before', '&':'confirm-before'}.items():
             self.assertIn(cmd, self.tm('list-keys', '-T', 'prefix', key))
         self.assertNotRegex(keys, r'-T close-quick\s')
