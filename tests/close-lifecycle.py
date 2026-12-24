@@ -167,7 +167,7 @@ class Close(unittest.TestCase):
         self.tm('split-window', '-h', 'cat')
         victim = self.active()[2]
         self.keys(P + b'c')
-        self.keys(b'\x1bn')  # root Alt+n (keyboard Ctrl+Tab)
+        self.keys(b'\x1b[9;5u')  # root Ctrl+Tab
         self.assertEqual(self.active()[1], second)
         self.keys(P + b'u')
         self.assertEqual(self.active()[2], victim)
