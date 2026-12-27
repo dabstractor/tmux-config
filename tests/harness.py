@@ -38,7 +38,7 @@ class Server:
         (dest / 'scripts').mkdir()
         # scripts/soft-close.py is this config's former built-in helper. The config no longer
         # calls it; the handover tests stage a server that still runs it.
-        for name in ['soft-close.py', 'close-handover.sh', 'switch-popup.sh', 'switch-or-new.sh']:
+        for name in ['soft-close.py', 'close-handover.sh', 'pane-marks-repaint.sh', 'switch-popup.sh', 'switch-or-new.sh']:
             shutil.copy(ROOT / 'scripts' / name, dest / 'scripts' / name)
         # tmux.conf loads tmux-bind-repeat from where TPM installs it. Stage the plugin checkout
         # there (entry point + adapter only) so the isolated server runs the real artifact.
