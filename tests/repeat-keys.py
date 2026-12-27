@@ -94,6 +94,16 @@ class RepeatKeys(unittest.TestCase):
         self.assertEqual(self.table(), 'swap-repeat')
         self.assertEqual(self.tm('list-windows', '-F', '#{window_id}').splitlines(), [second, first])
 
+    def test_prefix_ctrl_tab_moves_windows(self):
+        first = self.tm('display', '-p', '#{window_id}')
+        second = self.tm('new-window', '-P', '-F', '#{window_id}', 'cat -v')
+        order = lambda: self.tm('list-windows', '-F', '#{window_id}').splitlines()
+        self.enter(b'\x1b[9;6u')                      # C-Space, then the encoder's C-BTab
+        self.assertEqual(self.table(), 'swap-repeat')
+        self.assertEqual(order(), [second, first])
+        self.keys(b'\x1b[9;5u', .3)                   # keep turning: C-Tab repeats inside the table
+        self.assertEqual(order(), [first, second])
+
     def test_reload_replaces_old_bindings(self):
         self.tm('bind-key', '-n', 'M-n', 'select-window', '-n')
         self.tm('bind-key', '-r', '-n', 'M-p', 'select-window', '-p')

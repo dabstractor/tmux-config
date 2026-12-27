@@ -1,8 +1,12 @@
 #!/usr/bin/env python3
-"""Run: python3 -B tests/close-lifecycle.py. All input goes to private PTYs."""
-import json
-import runpy
+"""tmux-soft-close as this config installs it. Run: python3 -B tests/close-lifecycle.py.
+
+All input goes to private PTYs. The lifecycle itself is the plugin's own suite; what is
+checked here is the wiring: keys and timers as declared, the quit table, status fields,
+pickers, and the handover from this config's former built-in helper."""
 import os
+import re
+import shlex
 import subprocess
 import time
 import unittest
@@ -10,6 +14,19 @@ import unittest
 from harness import ROOT, Server
 
 P = b'\0'  # terminal Ctrl+Space
+KEYS = {'c': 'pane', 'C-c': 'window', 'C-w': 'window', 'C': 'session', 'u': 'undo', 'q': 'quick'}
+LEGACY_OPTIONS = ['@close_grace_pane', '@close_grace_window', '@close_grace_session', '@close_quick_window',
+                  '@close_heads', '@close_commit_clients', '@close_undo_clients', '@close_undo_window_clients',
+                  '@close_pending', '@close_stack', '@close_clock']
+LEGACY_HOOK = 'client-session-changed[901] run-shell -C "set-option -u -t #{q:hook_session} @tmux_close_pending"'
+
+
+def command(tm, table, key):
+    """The command behind one key of a table; '' when the key is unbound."""
+    try:
+        return tm('list-keys', '-T', table, '-F', '#{key_command}', key)
+    except RuntimeError:
+        return ''
 
 
 class Close(unittest.TestCase):
@@ -17,438 +34,476 @@ class Close(unittest.TestCase):
         self.server = Server()
         self.addCleanup(self.server.stop)
         self.tm = self.server.tmux
+        self.seen = bytearray()
         self.fd = self.server.start()
+        self.fds = [self.fd]
+        self.mine = self.client()
 
-    def keys(self, data, delay=.15):
-        os.write(self.fd, data)
-        return self.server.read(self.fd, delay)
+    # ── input and observation ────────────────────────────────────────────────
 
-    def active(self):
-        return self.tm('list-clients', '-F', '#{session_id} #{window_id} #{pane_id}').split()
+    def drain(self, duration):
+        """What any client's screen gained over a moment. Everything shown is kept."""
+        data = b''.join(self.server.read(fd, duration) for fd in self.fds)
+        self.seen.extend(data)
+        return data
 
-    def table(self):
-        return self.tm('list-clients', '-F', '#{client_key_table}')
+    def mark(self):
+        return len(self.seen)
 
-    def commit_ready(self):
-        return self.tm('list-clients', '-F', '#{m:*:#{client_pid}:*,#{@close_commit_clients}}').splitlines()[0] == '1'
+    def since(self, mark, duration=.5):
+        """Read a moment more, then everything the screens have shown since the mark."""
+        self.drain(duration)
+        return bytes(self.seen[mark:])
 
-    def soft_close(self):
-        # A previous close may already be armed. Wait for the new token.
-        old = self.tm('show', '-gqv', '@close_heads')
-        self.keys(P + b'c', 0)
-        self.wait(lambda: self.tm('show', '-gqv', '@close_heads') != old and self.commit_ready(), timeout=1)
-        self.assertEqual(self.table(), 'root')
-
-    def stack(self):
-        return json.loads(self.tm('show', '-gqv', '@close_stack') or '[]')
-
-    def panes(self):
-        return dict(line.split() for line in self.tm('list-panes', '-a', '-F', '#{pane_id} #{pane_pid}').splitlines())
-
-    def windows(self):
-        return self.tm('list-windows', '-t', 'main:', '-F', '#{window_id}').split()
-
-    def wait(self, condition, timeout=2):
+    def wait(self, condition, timeout=4):
         until = time.monotonic() + timeout
         while time.monotonic() < until:
             if condition():
                 return
-            self.server.read(self.fd, .025)
-        self.fail('condition timed out: ' + self.tm('show-messages')[:1200])
+            self.drain(.025)
+        state = ' | '.join([str(self.fields()), str(self.panes()),
+                            self.tm('list-sessions', '-F', '#{session_id}|#{@soft-close-pending}'
+                                    '|#{@soft-close-holding}|#{session_name}').replace('\n', ' ')])
+        self.fail('condition timed out: ' + state + ' :: ' + self.tm('show-messages')[-700:])
 
-    def test_migration(self):
-        keys = self.tm('list-keys')
-        for key in ['C-q', 'M-c', 'C-S-c', 'c', 'C', 'C-w', 'C-c', 'u', 'q', 'Q',
-                    'BSpace', 'C-BSpace', 'S-BSpace', 'v', 'C-v', 'V']:
-            self.tm('bind', key, 'display-message', 'stale')
-        for key in ('Q', 'M-u'):
-            self.tm('bind', '-n', key, 'display-message', '@close_quick_tty')
-            self.tm('bind', '-T', 'close-quick', key, 'display-message', 'stale')
-        for _ in range(2):
-            self.tm('source-file', self.server.config)
-            self.assertEqual(keys, self.tm('list-keys'))
-        for key, cmd in {'c':' pane ', 'C':' session ', 'C-c':' window ', 'C-w':' window ',
-                         'u':' undo ', 'q':' quit ', 'Space':'display-panes',
-                         '%':'split-window -h', 's':'split-window -v', 'C-t':'break-pane',
-                         'T':'pane-to-session', 'w':'choose-tree -Zw', 'W':'choose-tree -s',
-                         'M-w':'choose-tree -Z', 'C-v':'last-window', 'v':'last-pane',
-                         'V':'session_history.sh toggle', 'C-S-BSpace':'session_history.sh pick',
-                         'C-Space':'tmux-spyglass/scripts/open.sh', 'C-Enter':'auto_pane', 'C-n':'join-pane',
-                         'x':'confirm-before', '&':'confirm-before'}.items():
-            self.assertIn(cmd, self.tm('list-keys', '-T', 'prefix', key))
-        self.assertNotRegex(keys, r'-T close-quick\s')
-        for key in ['C-q', 'M-c', 'C-S-c', 'Q', 'BSpace', 'C-BSpace', 'S-BSpace']:
-            self.assertNotRegex(keys, rf'prefix\s+{key}\s')
-        self.assertNotRegex(keys, r'root\s+(M-u|Q)\s')
+    def client(self, session=None):
+        """One client: the one attached to a session, else the first attached."""
+        args = ('-t', session + ':') if session else ()
+        return self.tm('list-clients', *args, '-F', '#{client_name}').splitlines()[0]
 
-    def test_live_undo_and_quiet_timer(self):
-        self.tm('split-window', '-h', '-b', 'cat')
-        before = self.active(), self.panes()
+    def tables(self):
+        """client name -> key table."""
+        return dict(line.split() for line in
+                    self.tm('list-clients', '-F', '#{client_name} #{client_key_table}').splitlines())
+
+    def fields(self, client=None):
+        """count | kind | seconds | quick | status, read the way the status line reads them."""
+        scope = ('-c', client) if client else ()
+        return self.tm('display-message', '-p', *scope, '-F',
+                       '#{E:@soft-close-count}|#{E:@soft-close-kind}|#{E:@soft-close-seconds}'
+                       '|#{E:@soft-close-quick}|#{E:@soft-close-status}').split('|')
+
+    def count(self, client=None):
+        # Unset until the first close on a server: never a positive match (the plugin's rule).
+        return int(self.fields(client)[0] or 0)
+
+    def panes(self):
+        """pane id -> pid, over every session."""
+        return dict(line.split() for line in
+                    self.tm('list-panes', '-a', '-F', '#{pane_id} #{pane_pid}').splitlines())
+
+    def panes_of(self, session):
+        return self.tm('list-panes', '-t', session + ':', '-F', '#{pane_id}').split()
+
+    def windows_of(self, session):
+        return self.tm('list-windows', '-t', session + ':', '-F', '#{window_id}').split()
+
+    def sessions(self):
+        return self.tm('list-sessions', '-F', '#{session_name}').split()
+
+    def holder(self):
+        """The plugin's holding session while it holds work: (id, name), or None."""
+        rows = [line.split('|') for line in self.tm(
+            'list-sessions', '-F', '#{session_id}|#{@soft-close-pending}|#{@soft-close-holding}'
+            '|#{session_name}').splitlines()]
+        rows = [row for row in rows if row[1] or row[2]]
+        self.assertLessEqual(len(rows), 1)
+        return (rows[0][0], rows[0][3]) if rows else None
+
+    def command(self, table, key):
+        return command(self.tm, table, key)
+
+    def owner(self, key):
+        try:
+            return self.tm('list-keys', '-T', 'prefix', '-F', '#{key_note}', key)
+        except RuntimeError:
+            return ''
+
+    def visit_hooks(self):
+        return [line for line in self.tm('show-hooks', '-g', 'client-session-changed').splitlines()
+                if 'soft-close.py' in line and ' visit ' in line]
+
+    def counter(self, select=True):
+        """A pane of main running a counter. Closing it must keep the counter's process alive."""
+        pane = self.tm('split-window', '-d', '-t', 'main:', '-P', '-F', '#{pane_id}',
+                       "sh -c 'i=0; while :; do i=$((i+1)); echo $i; sleep 0.2; done'")
+        if select:
+            self.tm('select-pane', '-t', pane)
+        return pane
+
+    def progress(self, pane):
+        lines = [line for line in self.tm('capture-pane', '-p', '-t', pane).splitlines() if line.strip()]
+        return int(lines[-1]) if lines else 0
+
+    def soft_close(self, key=b'c'):
+        old = self.count()
+        self.keys(P + key, 0)
+        self.wait(lambda: self.count() == old + 1)
+        self.assertEqual(self.tables()[self.mine], 'root')
+
+    def undo(self):
+        self.keys(P + b'u', 0)
+        self.wait(lambda: self.count() == 0)
+
+    def keys(self, data, delay=.15):
+        os.write(self.fd, data)
+        return self.drain(delay)
+
+    def legacy(self, *bindings):
+        """Prefix keys wired to the old helper, as this config used to wire them."""
+        helper = self.server.home / '.config/tmux' / 'scripts' / 'soft-close.py'
+        for key, argument in bindings:
+            self.tm('bind', key, 'run-shell', '%s %s' % (helper, argument))
+        return str(helper)
+
+    def old_server(self):
+        """A server as this config left it before the plugin: the old helper on the close
+        keys, with its hook and options, next to entries that were never this config's."""
+        server = Server(soft_close=False)
+        self.addCleanup(server.stop)
+        self.server, self.tm, self.fd = server, server.tmux, server.start()
+        self.fds = [self.fd]
+        self.mine = self.client()
+        self.tm('set-hook', '-g', 'client-session-changed[901]',
+                'run-shell -C "set-option -u -t #{q:hook_session} @tmux_close_pending"')
+        self.tm('set-hook', '-g', 'client-session-changed[7]', 'run-shell -b /bin/true')
+        self.tm('set', '-g', '@close_stack', '[]', ';', 'set', '-g', '@close_heads', '',
+                ';', 'set', '-g', '@close_clock', 'stale', ';', 'set', '-g', '@close_grace_pane', '12',
+                ';', 'set', '-g', '@close_mystery', 'keep')
+        return self.legacy(('c', 'close #{q:socket_path} pane #{q:pane_id} #{q:client_name}'),
+                           ('C', 'close #{q:socket_path} session #{q:session_id} #{q:client_name}'),
+                           ('u', 'undo #{q:socket_path} #{q:client_name} _#{q:@close_heads}'))
+
+    # ── what the config installs ─────────────────────────────────────────────
+
+    def test_cold_server_takes_exactly_the_declared_keys(self):
+        for key, kind in KEYS.items():
+            command = self.command('prefix', key)
+            self.assertEqual(self.owner(key), 'soft-close:' + kind)
+            self.assertIn('tmux-soft-close/scripts/soft-close.py --socket', command)
+            self.assertIn(' %s #{q:socket_path} #{client_pid} #{client_created} #{q:client_tty} ' % kind,
+                          command)
+            self.assertTrue(command.endswith("' #{q:session_id} #{q:window_id} #{q:pane_id}\""), command)
+        # Native neighbours are not this plugin's.
+        for key in 'x & Space'.split():
+            self.assertNotIn('soft-close', self.command('prefix', key))
+        self.assertIn('confirm-before', self.command('prefix', 'x'))
+        self.assertEqual(self.command('prefix', 'Space'), 'display-panes')
+        # One visit hook, no slot of the old helper, its neighbor kept.
+        self.assertEqual(len(self.visit_hooks()), 1)
+        hooks = self.tm('show-hooks', '-g', 'client-session-changed')
+        self.assertNotIn('client-session-changed[901]', hooks)
+        self.assertTrue(any('lazygit-split-done' in line for line in hooks.splitlines()), hooks)
+        # The quit table is this config's: five keys, unchanged by the plugin.
+        table = {match.group(1): match.group(2).strip() for match in
+                 (re.match(r'bind-key\s+-T close-quit (\S+) (.*)', line)
+                  for line in self.tm('list-keys', '-T', 'close-quit').splitlines())}
+        self.assertEqual(sorted(table), ['Any', 'Escape', 'q', 's', 'w'])
+        self.assertEqual([table[k] for k in 'qws'], ['kill-pane', 'kill-window', 'kill-session'])
+        self.assertIn('"quit cancelled"', table['Escape'])
+        # Declared timers; nothing left of the old helper's options.
+        for name, value in [('grace-pane', '12'), ('grace-window', '15'), ('grace-session', '30'),
+                            ('quick-window', '5'), ('otherwise-table', 'close-quit')]:
+            self.assertEqual(self.tm('show-options', '-gqv', '@soft-close-' + name), value)
+        self.assertEqual(self.tm('show-options', '-gqv', '@spyglass-close-command'), '')
+        for name in LEGACY_OPTIONS:
+            self.assertEqual(self.tm('show-options', '-gqv', name), '')
+        # Status fragments are templates read per client.
+        right = self.tm('show', '-gv', '@tubular_status_right_text')
+        self.assertIn('#{?#{E:@soft-close-count},', right)
+        self.assertIn('#{?#{E:@soft-close-quick},', right)
+        self.assertNotIn('@close_', right)
+        self.assertEqual(self.tm('show', '-gv', '@tubular_state_color'),
+                         '#{?#{==:#{E:@soft-close-kind},window},#678b86,'
+                         '#{?#{==:#{E:@soft-close-kind},pane},#6e9690,}}')
+        self.assertIn(self.fields()[0], ('', '0'))  # nothing pending shows nothing
+        self.assertNotIn(b'not loaded', self.drain(.5))
+
+    def test_three_reloads_change_nothing(self):
+        def snapshot():
+            hooks = self.tm('show-hooks', '-g').splitlines()
+            options = self.tm('show', '-g').splitlines()
+            return (self.tm('list-keys'),
+                    sorted(line for line in hooks + options if 'soft-close' in line or 'soft_close' in line))
+        before = snapshot()
+        for _ in range(3):
+            self.server.reload()
+            self.drain(.2)
+        self.assertEqual(snapshot(), before)
+        self.assertEqual(len(self.visit_hooks()), 1)
+        self.assertNotIn(b'not loaded', self.drain(.3))
+
+    def test_disabling_every_key_unbinds_and_re_enabling_binds(self):
+        # Blank keys, then the plugin's entry point alone (TPM's part), unbinds it; the next
+        # reload of this config re-declares the keys and binds it again.
+        for name in 'pane-key window-key session-key undo-key quick-key otherwise-table'.split():
+            self.tm('set', '-g', '@soft-close-' + name, '')
+        self.tm('run-shell', str(self.server.home / '.config/tmux/plugins/tmux-soft-close/soft_close.tmux'))
+        for key in KEYS:
+            self.assertEqual(self.owner(key), '')
+        self.assertEqual(self.visit_hooks(), [])
+        self.assertNotIn('--socket', self.tm('list-keys'))
+        self.server.reload()
+        for key, kind in KEYS.items():
+            self.assertEqual(self.owner(key), 'soft-close:' + kind)
+        self.assertEqual(len(self.visit_hooks()), 1)
+
+    # ── closing, undoing, timers ─────────────────────────────────────────────
+
+    def test_pane_close_and_undo_keep_the_process(self):
+        pane = self.counter()
+        pid, progress = self.panes()[pane], self.progress(pane)
+        mark = self.mark()
         self.soft_close()
-        self.assertNotEqual(self.active(), before[0])
-        self.assertEqual(self.panes(), before[1])
-        self.wait(lambda: 'pending' in self.tm('show', '-gqv', '@close_pending'))
-        self.keys(P + b'u')
-        self.assertEqual((self.active(), self.panes()), before)
-        self.assertFalse(self.stack())
-        self.assertFalse(self.tm('show', '-gqv', '@close_pending'))
-        self.assertNotIn(b'returned 1', self.server.read(self.fd, 3.1))
-        self.assertNotIn('returned 1', self.tm('show-messages'))
-        self.assertEqual(self.table(), 'root')
+        self.assertNotIn(pane, self.panes_of('main'))
+        self.assertEqual(self.panes()[pane], pid)
+        held = self.holder()
+        self.assertTrue(held[1].startswith('__soft_close_'), held)
+        count, kind, seconds, quick, status = self.fields()
+        self.assertEqual((count, kind, quick), ('1', 'pane', '1'))  # quick for five seconds
+        self.assertTrue(1 <= int(seconds) <= 12, seconds)           # this config's pane timer
+        self.assertEqual(status, '1 pending · pane %ss' % seconds)
+        self.assertIn(b'to undo', self.since(mark))
+        mark = self.mark()
+        self.undo()
+        self.wait(lambda: pane in self.panes_of('main'))
+        self.assertEqual(self.panes()[pane], pid)
+        self.wait(lambda: self.progress(pane) > progress)
+        self.assertIn(b'Restored', self.since(mark))
+        self.wait(lambda: self.holder() is None)
 
-    def test_v_stack_navigates_without_closing(self):
-        _, first, original = self.active()
-        self.tm('split-window', 'cat')
-        newer = self.active()[2]
-        self.keys(P + b'v')
-        self.assertEqual(self.active()[2], original)
-        self.keys(P + b'v')
-        self.assertEqual(self.active()[2], newer)
-        self.tm('new-window', 'cat')
-        second = self.active()[1]
-        self.keys(P + b'\x16')
-        self.assertEqual(self.active()[1], first)
-        self.keys(P + b'\x16')
-        self.assertEqual(self.active()[1], second)
-        self.assertEqual(len(self.panes()), 3)
-        self.assertFalse(self.stack())
-
-    def test_lowercase_prefixed_commit_and_bare_passthrough(self):
-        self.tm('split-window', '-h', 'cat')
-        victim = self.active()[2]
+    def test_promotion_and_timers(self):
+        other = self.tm('new-window', '-d', '-t', 'main:', '-P', '-F', '#{window_id}', 'cat')
+        # A window's last pane closes as its window.
+        window = self.tm('display-message', '-p', '#{window_id}')
         self.soft_close()
-        self.keys(b'zQq')
-        self.assertEqual(self.tm('capture-pane', '-p').strip(), 'zQq')
-        self.assertIn(victim, self.panes())
-        self.keys(P + b'Q')
-        self.assertIn(victim, self.panes())
-        self.keys(P + b'q')
-        self.wait(lambda: victim not in self.panes())
-        self.assertFalse(self.stack())
-        self.assertEqual(self.table(), 'root')
-        self.assertEqual(len(self.panes()), 1)
-        self.tm('split-window', '-h', 'cat')
-        victim = self.active()[2]
-        self.keys(P + b'c' + P + b'q')
-        self.wait(lambda: victim not in self.panes())
-        self.assertEqual(len(self.panes()), 1)
+        count, kind, seconds = self.fields()[:3]
+        self.assertEqual((count, kind), ('1', 'window'))
+        self.assertTrue(1 <= int(seconds) <= 15, seconds)
+        self.assertNotIn(window, self.windows_of('main'))
+        self.undo()
+        self.wait(lambda: window in self.windows_of('main'))
+        # The last window closes as the session: really closed, the client lands elsewhere.
+        self.soft_close(b'C')
+        count, kind, seconds = self.fields()[:3]
+        self.assertEqual((count, kind), ('1', 'session'))
+        self.assertTrue(1 <= int(seconds) <= 30, seconds)
+        self.assertNotIn('main', self.sessions())
+        landing = self.tm('display-message', '-c', self.client(), '-p', '#{session_name}')
+        self.assertNotEqual(landing, 'main')
+        self.undo()
+        self.wait(lambda: 'main' in self.sessions() and self.count() == 0)
+        self.wait(lambda: set(self.windows_of('main')) == {window, other})
+        self.wait(lambda: landing not in self.sessions())
 
-    def test_stale_commit_does_not_retarget_or_arm_quit(self):
-        self.tm('split-window', '-h', 'cat')
+    def test_ordinary_input_reaches_the_pane_while_work_is_pending(self):
+        self.counter()  # the active pane; the window's other pane still runs cat
         self.soft_close()
-        old = self.tm('show', '-gqv', '@close_heads')
-        self.keys(P + b'u')
+        self.assertIn(b'hello', self.keys(b'hello', .3))
+        self.assertEqual(self.count(), 1)
+
+    def wake(self, fd):
+        """tmux expands client formats for the most recently active client: make this one it."""
+        os.write(fd, b' ')
+        self.drain(.15)
+
+    def undo(self):
+        self.keys(P + b'u', 0)
+        self.wait(lambda: self.count() == 0)
+        self.drain(.3)  # let the restore finish: a key caught mid-undo is a stale snapshot
+
+    def status_hint(self):
+        """This config's status-right text, without its #() commands, rendered for the active client."""
+        text = re.sub(r'#\([^)]*\)', '', self.tm('show', '-gv', '@tubular_status_right_text'))
+        return self.tm('display-message', '-p', '-F', text)
+
+    def test_each_client_shows_only_its_own_closes(self):
+        self.tm('new-session', '-d', '-s', 'other', 'cat')
+        self.fds.append(self.server.attach('other'))
+        self.drain(.3)
+        self.counter()
+        mark = self.mark()
         self.soft_close()
-        before = self.panes(), self.stack()
-        client = self.tm('list-clients', '-F', '#{client_name}')
-        helper = self.server.home / '.config/tmux/scripts/soft-close.py'
-        subprocess.run([helper, 'quit', self.server.sock, client, '_' + old, '1'],
-                       check=True, env=self.server.env)
-        self.assertEqual((self.panes(), self.stack()), before)
-        self.assertEqual(self.table(), 'root')
+        # Each client's own status line tells the two apart.
+        self.assertEqual(self.fields()[:2], ['1', 'pane'])
+        self.assertIn(b'pending', self.since(mark))
+        self.assertIn('P u', self.status_hint())
+        self.assertIn('P q', self.status_hint())  # the quick commit window is open
+        self.wake(self.fds[1])
+        self.assertEqual(self.fields()[:2], ['0', ''])
+        self.assertNotIn('P u', self.status_hint())
+        self.assertNotIn('P q', self.status_hint())
+        # The other client's undo key is not a way into this stack.
+        mark = self.mark()
+        os.write(self.fds[1], P + b'u')
+        self.assertIn(b'Nothing to undo', self.since(mark))
+        self.wake(self.fd)
+        self.assertEqual(self.fields()[0], '1')
+        self.undo()
+        self.assertEqual(self.fields()[0], '0')
+        self.wake(self.fds[1])
+        self.assertEqual(self.fields()[0], '0')
 
-    def test_ordinary_input_while_pending(self):
-        self.tm('split-window', '-h', 'cat')
-        victim = self.active()[2]
-        for data, expected in [(b'abcQ', 'abcQ'), ('δ🙂'.encode(), 'δ🙂'),
-                               (b'\x1b[200~Qpaste\x1b[201~', 'Qpaste')]:
-            self.soft_close()
-            dest = self.active()[2]
-            before = self.tm('capture-pane', '-p', '-t', dest).strip()
-            self.keys(data)
-            self.assertEqual(self.tm('capture-pane', '-p', '-t', dest).strip(), before + expected)
-            self.assertEqual(self.table(), 'root')
-            self.assertEqual(self.stack()[-1]['id'], victim)
-            self.keys(P + b'u')
-            self.assertEqual(self.active()[2], victim)
-
-    def test_native_key_routes_while_pending(self):
-        second = self.tm('new-window', '-dP', '-F', '#{window_id}', 'cat')
-        self.tm('split-window', '-h', 'cat')
-        victim = self.active()[2]
-        self.keys(P + b'c')
-        self.keys(b'\x1b[9;5u')  # root Ctrl+Tab
-        self.assertEqual(self.active()[1], second)
-        self.keys(P + b'u')
-        self.assertEqual(self.active()[2], victim)
-        self.keys(P + b'c' + P + b'%', .35)  # consecutive leader chords
-        self.assertEqual(len(self.panes()), 4)
-        self.assertEqual(self.table(), 'root')
-        self.keys(P + b'u')
-        self.assertEqual(self.active()[2], victim)
-
-    def test_copy_mode_and_prefixed_only(self):
-        dest = self.active()[2]
-        self.tm('copy-mode', '-t', dest)
-        self.tm('split-window', '-h', 'cat')
-        victim = self.active()[2]
-        self.keys(P + b'c')
-        self.assertEqual(self.table(), 'root')
-        self.assertEqual(self.tm('list-clients', '-F', '#{pane_in_mode}'), '1')
-        self.keys(b'q')
-        self.assertEqual(self.tm('list-clients', '-F', '#{pane_in_mode}'), '0')
-        self.keys(P + b'u')
-        self.tm('set', '-g', '@close_quick_window', '0')
-        self.keys(P + b'cQ', .3)
-        self.assertEqual(self.table(), 'root')
-        self.assertEqual(self.tm('capture-pane', '-p', '-t', dest).strip(), 'Q')
-        self.keys(P + b'u')
-        self.assertEqual(self.active()[2], victim)
-
-    def test_undo_hint_is_not_a_prefix(self):
-        self.tm('set', '-g', '@tubular_mode_bg', '#{?client_prefix,active,normal}')
-        for _ in range(2):
-            self.tm('source-file', self.server.config)
-        self.tm('split-window', 'cat')
+    def test_reload_grants_no_fresh_grace(self):
+        pane = self.counter()
+        pid = self.panes()[pane]
         self.soft_close()
-        self.assertEqual(self.tm('list-clients', '-F', '#{E:@tubular_mode_bg}'), 'normal')
-        self.keys(P)
-        self.assertEqual(self.tm('list-clients', '-F', '#{E:@tubular_mode_bg}'), 'active')
-        self.keys(b'u')
-        self.assertFalse(self.stack())
+        seconds = int(self.fields()[2])
+        self.server.reload()
+        self.drain(.2)
+        self.assertEqual(self.fields()[:2], ['1', 'pane'])
+        self.assertLessEqual(int(self.fields()[2]), seconds)
+        self.assertEqual(len(self.visit_hooks()), 1)
+        self.undo()
+        self.wait(lambda: pane in self.panes_of('main'))
+        self.assertEqual(self.panes()[pane], pid)
 
-    def test_quick_timeout_and_leader(self):
-        self.tm('set', '-g', '@close_quick_window', '.45')
-        self.tm('split-window', 'cat')
-        before = self.active()
+    # ── commit and the quit table ────────────────────────────────────────────
+
+    def test_quick_commit_then_handoff_to_the_quit_table(self):
+        pane = self.counter()
+        mark = self.mark()
         self.soft_close()
-        self.wait(lambda: not self.commit_ready())
-        self.keys(P + b'q')
-        self.assertEqual(self.table(), 'close-quit')
-        self.assertEqual(self.stack()[-1]['id'], before[2])
-        self.keys(b'\x1b')
-        self.wait(lambda: self.table() == 'root')
-        self.keys(b'Q')
-        self.assertEqual(self.tm('capture-pane', '-p', '-t', self.active()[2]).strip(), 'Q')
-        self.keys(P + b'u')
-        self.assertEqual(before, self.active())
-        self.keys(P + b'c')
-        self.keys(P, .6)
-        self.assertEqual(self.table(), 'prefix')  # stale timeout didn't reset leader
-        self.keys(b'u')
-        self.assertEqual(before, self.active())
-
-    def test_stack_window_order_and_promotion(self):
-        self.tm('new-window', 'cat')
-        self.tm('new-window', '-d', 'cat')
-        self.tm('split-window', 'cat')
-        before = self.active(), self.windows(), self.panes()
-        self.keys(P + b'c')
-        self.keys(P + b'c')  # last pane promotes to window
-        self.assertEqual([e['kind'] for e in self.stack()], ['pane', 'window'])
-        self.assertEqual(len(self.windows()), 2)
-        self.keys(P + b'u')
-        self.assertEqual(self.windows(), before[1])
-        self.keys(P + b'u')
-        self.assertEqual((self.active(), self.windows(), self.panes()), before)
-        for key in (b'\x03', b'\x17'):
-            self.keys(P + key)
-            self.assertEqual(len(self.windows()), 2)
-            self.keys(P + b'u')
-            self.assertEqual((self.active(), self.windows(), self.panes()), before)
-
-    def test_one_holder_independent_expiry_and_commit(self):
-        self.tm('set', '-g', '@close_grace_pane', '.9')
-        self.tm('new-window', 'cat')
-        self.tm('split-window', 'cat')
-        first = self.active()[2]
+        self.keys(P + b'q', 0)
+        self.wait(lambda: self.count() == 0)
+        self.assertNotIn(pane, self.panes())  # destroyed, its process with it
+        self.assertIn(b'Committed', self.since(mark))
+        # After the five seconds, q commits nothing. It hands the client to the quit table,
+        # where nothing happens until a second key: Escape takes it back out.
+        pane = self.counter()
         self.soft_close()
-        second = self.active()[2]
-        self.soft_close()
-        a, b = self.stack()
-        self.assertEqual(a['hold'], b['hold'])
-        self.assertEqual(len(self.tm('list-sessions').splitlines()), 2)
-        self.assertNotEqual(a['parked'], b['parked'])
-        self.wait(lambda: first not in self.panes())
-        self.assertIn(second, self.panes())
-        self.wait(lambda: len(self.stack()) == 1)
-        self.keys(P + b'q')
-        self.wait(lambda: self.tm('list-sessions', '-F', '#S') == 'main')
-        self.assertNotIn(second, self.panes())
-
-    def test_concurrent_clients_share_only_the_holder(self):
-        self.tm('new-session', '-ds', 'other', 'cat')
-        other = self.server.attach('other')
-        for session in ('main:', 'other:'):
-            self.tm('split-window', '-t', session, 'cat')
-        os.write(self.fd, P + b'c')
-        os.write(other, P + b'c')
-        self.wait(lambda: len(self.stack()) == 2)
-        a, b = self.stack()
-        self.assertEqual(a['hold'], b['hold'])
-        self.assertNotEqual(a['owner'], b['owner'])
-        self.keys(P + b'u')
-        self.wait(lambda: len(self.stack()) == 1)
-        os.write(other, P + b'q')
-        self.wait(lambda: not self.stack())
-        sessions = self.tm('list-sessions', '-F', '#S #{window_panes}').splitlines()
-        self.assertEqual(sorted(sessions), ['main 2', 'other 1'])
-
-    def test_holder_visit_returns_every_window(self):
-        self.tm('new-window', 'cat')
-        self.tm('split-window', 'cat')
+        self.wait(lambda: self.fields()[3] == '0', timeout=7)
+        mark = self.mark()
+        self.keys(P + b'q', 0)
+        self.wait(lambda: self.tables()[self.client()] == 'close-quit')
+        self.assertEqual(self.count(), 1)
+        self.assertIn(pane, self.panes())
+        self.keys(b'\x1b', .3)
+        self.assertEqual(self.tables()[self.client()], 'root')
+        self.assertIn(b'quit cancelled', self.since(mark))
+        self.assertEqual(self.count(), 1)
+        self.undo()
+        # With nothing pending, q goes straight to the table. Any other key cancels too.
+        def quit_table():
+            self.keys(P + b'q', 0)
+            self.wait(lambda: self.tables()[self.client()] == 'close-quit')
         before = self.panes()
+        quit_table()
+        self.assertEqual(self.panes(), before)  # nothing happens before a second key
+        self.keys(b'j', .3)  # any other key cancels
+        self.assertEqual(self.tables()[self.client()], 'root')
+        self.assertEqual(self.panes(), before)
+        quit_table()
+        self.keys(b'q', .3)
+        self.assertEqual(len(self.panes()), len(before) - 1)
+        self.tm('new-session', '-d', '-s', 'other', 'cat')
+        quit_table()
+        self.keys(b's', .3)
+        self.assertEqual(self.sessions(), ['other'])
+
+    # ── everything else that closes or lists work ────────────────────────────
+
+    def test_pickers_hide_parked_work(self):
+        self.counter()
         self.soft_close()
-        self.soft_close()
-        self.tm('switch-client', '-t', self.stack()[0]['hold'] + ':')
-        self.wait(lambda: self.tm('list-sessions', '-F', '#S') == 'main')
-        self.assertFalse(self.stack())
-        self.assertEqual(self.active()[0], '$0')
-        self.assertEqual(self.panes(), before)
+        held = self.holder()[0]
+        shown = self.tm('list-sessions', '-f', '#{==:#{@soft-close-pending},}', '-F', '#{session_id}').split()
+        self.assertNotIn(held, shown)
+        self.assertIn('$0', shown)
+        for key in 'w W M-w S "'.split():
+            self.assertIn('#{==:#{@soft-close-pending},}', self.command('prefix', key))
+        listing = subprocess.run([str(ROOT / 'scripts/switch-or-new.sh'), 'panes', self.server.sock],
+                                 env=self.server.env, capture_output=True, text=True, timeout=10).stdout
+        self.assertNotIn(held, listing)
+        script = (ROOT / 'scripts/switch-or-new.sh').read_text()
+        self.assertNotIn('@tmux_close_pending', script)
+        self.assertEqual(script.count('#{==:#{@soft-close-pending},}'), 2)
 
-    def test_shared_holder_changed_work_and_guard(self):
-        helper = runpy.run_path(str(ROOT / 'scripts/soft-close.py'))
-        self.tm('new-window', 'cat')
-        self.tm('new-window', 'cat')
-        self.soft_close()
-        self.soft_close()
-        a, b = self.stack()
-        self.tm('split-window', '-t', b['parked'], 'cat')
-        before = self.panes()
-        helper['destroy'](helper['Tmux'](self.server.sock), b)
-        self.assertEqual(self.panes(), before)
-        self.keys(P + b'q')
-        self.wait(lambda: b['parked'] in self.windows())
-        self.assertEqual(self.panes(), before)
-        self.assertEqual(self.stack(), [a])
-        self.keys(P + b'u')
-        self.wait(lambda: self.tm('list-sessions', '-F', '#S') == 'main')
-        self.assertEqual(self.panes(), before)
+    def test_the_picker_can_run_the_pane_binding_for_another_pane(self):
+        # tmux-spyglass puts its client on the picked pane, runs the command behind prefix+c
+        # as expanded for that client and pane, then looks back.
+        pane = self.counter(select=False)
+        pid = self.panes()[pane]
+        client = self.client()
+        target = self.tm('display-message', '-t', pane, '-p', '#{session_id}:#{window_id}.#{pane_id}')
+        self.tm('switch-client', '-c', client, '-Z', '-t', target)
+        self.drain(.2)
+        binding = shlex.split(self.command('prefix', 'c'))
+        self.assertEqual(binding[0], 'run-shell')
+        expanded = self.tm('display-message', '-p', '-c', client, '-t', target, binding[1])
+        self.assertNotIn('#{', expanded)
+        subprocess.run(['/bin/sh', '-c', expanded], env=self.server.env, check=True,
+                       capture_output=True, timeout=15)
+        self.wait(lambda: self.count() == 1)
+        self.assertEqual(self.panes()[pane], pid)
+        self.undo()
+        self.wait(lambda: pane in self.panes_of('main'))
+        self.assertEqual(self.panes()[pane], pid)
 
-    def test_reconcile_lost_state_and_name_collision(self):
-        self.tm('split-window', 'cat')
-        before = self.panes()
-        self.soft_close()
-        self.tm('set', '-gu', '@close_clock', ';', 'set', '-gu', '@close_stack')
-        self.tm('source-file', self.server.config)
-        self.assertEqual(self.tm('list-sessions', '-F', '#S'), 'main')
-        self.assertEqual(self.panes(), before)
-        self.assertFalse(self.tm('show', '-gqv', '@close_pending'))
-        self.tm('new-session', '-ds', '__tmux_close_hold__', 'cat')
-        before = self.panes()
-        self.keys(P + b'c')
-        self.assertFalse(self.stack())
-        self.assertEqual(self.panes(), before)
-        self.assertEqual(len(self.windows()), 2)
+    # ── handover from this config's former built-in helper ───────────────────
 
-    def test_last_window_and_session(self):
-        before = self.active(), self.panes()
-        self.keys(P + b'c')
-        self.assertEqual(self.stack()[0]['kind'], 'session')
-        self.assertNotEqual(self.active()[0], before[0][0])
-        self.assertEqual(self.tm('list-sessions', '-F', '#{session_id}').count('$'), 2)
-        self.keys(P + b'u')
-        self.assertEqual(self.active(), before[0])
-        self.assertEqual(self.panes()[before[0][2]], before[1][before[0][2]])
-        self.keys(P + b'C')
-        self.keys(P + b'q')
-        self.assertNotIn(before[0][2], self.panes())
+    def test_idle_leftovers_of_the_old_helper_are_retired(self):
+        helper = self.old_server()
+        self.server.install_plugin()
+        self.server.reload()
+        self.assertNotIn(b'postponed', self.drain(.4))
+        for key, kind in KEYS.items():
+            self.assertEqual(self.owner(key), 'soft-close:' + kind)
+        self.assertNotIn(helper, self.tm('list-keys'))
+        hooks = self.tm('show-hooks', '-g', 'client-session-changed')
+        self.assertNotIn('client-session-changed[901]', hooks)
+        self.assertIn('client-session-changed[7] run-shell -b /bin/true', hooks)
+        self.assertTrue(any('lazygit-split-done' in line for line in hooks.splitlines()), hooks)
+        for name in LEGACY_OPTIONS:
+            self.assertEqual(self.tm('show-options', '-gqv', name), '')
+        self.assertEqual(self.tm('show-options', '-gqv', '@close_mystery'), 'keep')
+        self.assertEqual(len(self.visit_hooks()), 1)
 
-    def test_expiry_and_reclose(self):
-        self.tm('split-window', 'cat')
-        self.tm('set', '-g', '@close_grace_pane', '.65')
-        victim = self.active()[2]
-        self.keys(P + b'c')
-        self.keys(P + b'u')
-        self.tm('set', '-g', '@close_grace_pane', '1.25')
-        self.keys(P + b'c', .8)
-        self.assertIn(victim, self.panes())
-        self.wait(lambda: victim not in self.panes())
-        self.wait(lambda: not self.tm('show', '-gqv', '@close_pending'))
-        self.assertEqual(len(self.panes()), 1)
-        self.assertEqual(self.table(), 'root')
+    def test_postponed_while_the_old_helper_still_holds_work(self):
+        helper = self.old_server()
+        pane = self.counter()
+        pid = self.panes()[pane]
+        subprocess.run(['python3', '-B', helper, 'close', self.server.sock, 'pane', pane, self.client()],
+                       env=self.server.env, capture_output=True, timeout=15)
+        self.wait(lambda: pane not in self.panes_of('main'))
+        stack = self.tm('show-options', '-gqv', '@close_stack')
+        # A reload with that work pending leaves it with the helper that parked it.
+        self.server.install_plugin()
+        self.server.reload()
+        self.assertIn(b'tmux-soft-close: postponed', self.drain(.6))
+        for key in 'c C u'.split():
+            self.assertNotIn('--socket', self.command('prefix', key))
+        self.assertIn(helper, self.command('prefix', 'u'))
+        self.assertEqual(self.tm('show-options', '-gqv', '@close_stack'), stack)
+        self.assertEqual(self.tm('show-options', '-gqv', '@soft-close-pane-key'), '')
+        self.assertIn(LEGACY_HOOK, self.tm('show-hooks', '-g', 'client-session-changed'))
+        self.assertEqual(len(self.visit_hooks()), 0)
+        # The helper's own undo key still works, and the next reload hands over.
+        self.keys(P + b'u', 0)
+        self.wait(lambda: pane in self.panes_of('main'))
+        self.assertEqual(self.panes()[pane], pid)
+        self.server.reload()
+        for key, kind in KEYS.items():
+            self.assertEqual(self.owner(key), 'soft-close:' + kind)
+        self.assertNotIn(LEGACY_HOOK, self.tm('show-hooks', '-g', 'client-session-changed'))
+        self.assertEqual(self.count(), 0)
 
-    def test_final_guard_rechecks_session_contents(self):
-        # Simulate work arriving *after* the Python validation, as tmux is
-        # about to process the destroy command. The server must veto it.
-        helper = runpy.run_path(str(ROOT / 'scripts/soft-close.py'))
-        self.tm('new-window', 'cat')
-        self.keys(P + b'C')
-        entry = self.stack()[0]
-        tx = helper['Tmux'](self.server.sock)
-        self.assertTrue(helper['protected'](tx, entry, tx.sessions()))
-        self.tm('split-window', '-t', entry['hold'] + ':', 'cat')
-        before = self.panes()
-        helper['destroy'](tx, entry)
-        self.assertEqual(self.panes(), before)
-
-    def test_inactive_session_expires_but_not_the_landing_workspace(self):
-        self.tm('new-window', 'cat')
-        self.tm('split-window', 'cat')
-        self.tm('set', '-g', '@close_grace_session', '.6')
-        self.keys(P + b'C')
-        landing = self.active()[2]
-        self.wait(lambda: not self.stack())
-        self.assertEqual(list(self.panes()), [landing])
-
-    def test_session_adoption_and_changed_work(self):
-        self.tm('set', '-g', '@close_grace_session', '.65')
-        self.keys(P + b'C')
-        landing = self.active()[0]
-        self.tm('switch-client', '-t', 'main:')
-        self.tm('switch-client', '-t', landing + ':')
-        self.wait(lambda: not self.stack())
-        self.assertIn('main', self.tm('list-sessions', '-F', '#S'))
-        self.tm('new-window', 'cat')
-        self.keys(P + b'\x17')
-        held = self.stack()[0]['hold']
-        self.tm('split-window', '-t', held + ':', 'cat')
-        before = self.panes()
-        self.keys(P + b'q')
-        self.assertEqual(self.panes(), before)
-        self.assertFalse(self.stack())
-
-    def test_missing_parent_and_picker(self):
-        self.tm('new-window', 'cat')
-        self.tm('split-window', 'cat')
-        victim = self.active()[2]
-        self.tm('set', '-g', '@close_quick_window', '0')
-        self.keys(P + b'c')
-        def pick(*args):
-            return subprocess.run([ROOT/'scripts/switch-or-new.sh', *args], env=self.server.env,
-                                  capture_output=True, text=True, check=True)
-        rows = pick('panes', self.server.sock)
-        self.assertFalse(rows.stderr)
-        self.assertNotIn(victim, rows.stdout)
-        self.assertIn(self.active()[2], rows.stdout)
-        tmp = self.server.home
-        (tmp/'query').write_text('no-match')
-        self.assertFalse(pick('search', tmp, self.server.sock).stderr)
-        self.assertFalse((tmp/(victim + '.label')).exists())
-        self.assertTrue((tmp/(self.active()[2] + '.label')).exists())
-        self.keys(P + b'qw')
-        self.keys(P + b'u')
-        self.assertEqual(self.active()[2], victim)
-        self.assertFalse(self.stack())
-
-    def test_quit_table(self):
-        self.tm('split-window', 'cat')
-        before = self.panes()
-        self.keys(P + b'q')
-        self.assertEqual(self.table(), 'close-quit')
-        self.keys(b'\x1b')
-        self.wait(lambda: self.table() == 'root')
-        self.keys(P + b'qj')
-        self.assertEqual(self.table(), 'root')
-        self.assertEqual(self.panes(), before)
-        self.keys(P + b'qq')
-        self.assertEqual(len(self.panes()), 1)
-        self.tm('new-session', '-ds', 'other', 'cat')
-        self.keys(P + b'qs')
-        self.assertEqual(self.tm('list-sessions', '-F', '#S'), 'other')
-
-    def test_linked_and_shared(self):
-        self.tm('new-session', '-ds', 'other', 'cat')
-        self.tm('new-window', 'cat')
-        self.tm('link-window', '-s', self.active()[1], '-t', 'other:')
-        before = self.panes()
-        self.keys(P + b'c')
-        self.assertFalse(self.stack())
-        self.assertEqual(before, self.panes())
-        self.tm('new-window', 'cat')
-        self.server.attach('main')
-        self.keys(P + b'c')
-        self.assertFalse(self.stack())
+    def test_without_the_plugin_the_old_helper_stays_whole(self):
+        """A machine without the plugin checkout keeps the helper its keys still run."""
+        helper = self.old_server()
+        self.server.reload()
+        self.assertIn(b'tmux-soft-close: not loaded', self.drain(.6))
+        self.assertIn(helper, self.command('prefix', 'c'))
+        for key in KEYS:
+            self.assertNotIn('--socket', self.command('prefix', key))
+        self.assertIn(LEGACY_HOOK, self.tm('show-hooks', '-g', 'client-session-changed'))
+        self.assertEqual(self.tm('show-options', '-gqv', '@close_clock'), 'stale')
+        self.assertEqual(self.tm('show-options', '-gqv', '@close_grace_pane'), '12')
+        self.assertEqual(len(self.visit_hooks()), 0)
+        # No native kill stands in for the plugin.
+        for key in 'C-c C-w q'.split():
+            self.assertNotIn('kill', self.command('prefix', key))
+        self.assertEqual(len(self.tm('list-keys', '-T', 'close-quit').splitlines()), 5)
 
 
 if __name__ == '__main__':
